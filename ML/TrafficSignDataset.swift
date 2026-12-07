@@ -55,6 +55,24 @@ nonisolated struct LabeledImages: Sendable {
     }
 }
 
+extension LabeledImages {
+    /// This dataset plus the classes of `other`. A class that exists in both is replaced by
+    /// the version from `other`; the rest keep their order and new classes come last.
+    func merged(with other: LabeledImages) -> LabeledImages {
+        precondition(imageSize == other.imageSize)
+        let base = keeping(classes: Set(classNames).subtracting(other.classNames))
+        let offset = Int32(base.classNames.count)
+        return LabeledImages(
+            classNames: base.classNames + other.classNames,
+            classCounts: base.classCounts + other.classCounts,
+            imageSize: imageSize,
+            pixels: base.pixels + other.pixels,
+            labels: base.labels + other.labels.map { $0 + offset },
+            skippedFiles: base.skippedFiles + other.skippedFiles
+        )
+    }
+}
+
 nonisolated enum DatasetError: LocalizedError {
     case noClassFolders(URL)
     case noImages(URL)
@@ -62,7 +80,7 @@ nonisolated enum DatasetError: LocalizedError {
     var errorDescription: String? {
         switch self {
         case .noClassFolders(let url):
-            "“\(url.lastPathComponent)” has no subfolders. Put each traffic sign class in its own folder."
+            "“\(url.lastPathComponent)” has no images and no subfolders. Put the images of each traffic sign class in a folder named after it."
         case .noImages(let url):
             "No readable images were found in “\(url.lastPathComponent)”."
         }
@@ -102,13 +120,55 @@ nonisolated enum TrafficSignDataset {
             .sorted { $0.path < $1.path }
     }
 
+    /// Whether `folder` holds image files directly, which makes it one class rather than a
+    /// root of class folders.
+    static func isClassFolder(_ folder: URL) -> Bool {
+        let files = (try? FileManager.default.contentsOfDirectory(
+            at: folder, includingPropertiesForKeys: nil, options: [.skipsHiddenFiles])) ?? []
+        return files.contains { imageExtensions.contains($0.pathExtension.lowercased()) }
+    }
+
+    /// Turns user-chosen folders into class folders.
+    ///
+    /// With `eachIsClass`, every folder is one class named after it, however its images are
+    /// nested (folders without any image are left out). Otherwise a folder with images
+    /// directly inside is one class, and any other folder contributes its subfolders.
+    static func resolveClassFolders(_ folders: [URL], eachIsClass: Bool = false) throws -> [URL] {
+        var result: [URL] = []
+        for folder in folders {
+            if eachIsClass {
+                if !imageFiles(in: folder).isEmpty { result.append(folder) }
+            } else if isClassFolder(folder) {
+                result.append(folder)
+            } else {
+                let classes = try classFolders(in: folder)
+                guard !classes.isEmpty else { throw DatasetError.noClassFolders(folder) }
+                result += classes
+            }
+        }
+        guard !result.isEmpty else { throw DatasetError.noImages(folders[0]) }
+        return result.sorted {
+            $0.lastPathComponent.localizedStandardCompare($1.lastPathComponent) == .orderedAscending
+        }
+    }
+
     /// - Parameter progress: called with (processed, total) while decoding.
     static func load(
         from root: URL,
         imageSize: Int,
         progress: (Int, Int) -> Void = { _, _ in }
     ) throws -> LabeledImages {
-        let folders = try classFolders(in: root)
+        try load(classFolders: resolveClassFolders([root]), source: root,
+                 imageSize: imageSize, progress: progress)
+    }
+
+    /// Loads exactly the given class folders; `source` only names the dataset in errors.
+    static func load(
+        classFolders folders: [URL],
+        source root: URL,
+        imageSize: Int,
+        progress: (Int, Int) -> Void = { _, _ in }
+    ) throws -> LabeledImages {
         guard !folders.isEmpty else { throw DatasetError.noClassFolders(root) }
 
         let filesPerClass = folders.map(imageFiles(in:))

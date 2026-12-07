@@ -1,0 +1,6 @@
+# cache
+/Assets.xcassets/
+
+# Xcode user state
+xcuserdata/
+.DS_Store
